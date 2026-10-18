@@ -110,3 +110,9 @@ sys_uptime(void)
   release(&tickslock);
   return xticks;
 }
+
+uint64
+sys_uptimeus(void)
+{
+  return r_time() / 10; // QEMU virt uses a 10 MHz timebase.
+}

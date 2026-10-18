@@ -24,6 +24,7 @@ int getpid(void);
 char *sys_sbrk(int, int);
 int pause(int);
 int uptime(void);
+uint64 uptimeus(void);
 int sync(void);
 
 // ulib.c

@@ -1,6 +1,13 @@
 K=kernel
 U=user
 
+COW ?= 1
+ifneq ($(COW),0)
+ifneq ($(COW),1)
+$(error COW must be 0 or 1)
+endif
+endif
+
 OBJS = \
   $K/entry.o \
   $K/start.o \
@@ -99,6 +106,15 @@ $K/kernel: $(OBJS) $K/kernel.ld
 $K/%.o: $K/%.S
 	$(CC) -march=rv64gc -g $(DETFLAGS) -c -o $@ $<
 
+$K/vm.o $U/cowtest.o: $K/forkmode.h
+
+$K/forkmode.h: FORCE
+	@printf '#define FORK_COW %s\n' '$(COW)' > $@.tmp
+	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
+
+.PHONY: FORCE
+FORCE:
+
 tags: $(OBJS)
 	etags kernel/*.S kernel/*.c
 
@@ -132,6 +148,7 @@ mkfs/mkfs: mkfs/mkfs.c $K/fs.h $K/param.h
 
 UPROGS=\
 	$U/_cat\
+	$U/_cowtest\
 	$U/_echo\
 	$U/_forktest\
 	$U/_grep\
@@ -160,7 +177,7 @@ fs.img: mkfs/mkfs README $(UPROGS)
 clean: 
 	rm -f *.tex *.dvi *.idx *.aux *.log *.ind *.ilg \
 	*/*.o */*.d */*.asm */*.sym \
-	$K/kernel fs.img \
+	$K/kernel $K/forkmode.h $K/forkmode.h.tmp fs.img \
 	mkfs/mkfs .gdbinit \
         $U/usys.S \
 	$(UPROGS)
@@ -203,3 +220,7 @@ check-qemu-version:
 .PHONY: fmt
 fmt:
 	clang-format -i $(wildcard kernel/*.[ch] user/*.[ch] mkfs/*.c)
+
+.PHONY: bench-fork
+bench-fork:
+	python3 compare-fork.py
