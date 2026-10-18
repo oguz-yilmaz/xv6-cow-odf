@@ -247,7 +247,11 @@ growproc(int n)
       return -1;
     }
   } else if (n < 0) {
-    sz = uvmdealloc(p->pagetable, sz, sz + n);
+    uint64 newsz = sz + n;
+    uint64 actual = uvmdealloc(p->pagetable, sz, newsz);
+    if (newsz < sz && actual != newsz)
+      return -1;
+    sz = actual;
   }
   p->sz = sz;
   return 0;

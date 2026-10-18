@@ -7,6 +7,17 @@ ifneq ($(COW),1)
 $(error COW must be 0 or 1)
 endif
 endif
+FORK ?= $(if $(filter 0,$(COW)),eager,cow)
+ifneq ($(words $(FORK)),1)
+$(error FORK must be eager, cow, or odf)
+endif
+ifeq ($(filter $(FORK),eager cow odf),)
+$(error FORK must be eager, cow, or odf)
+endif
+RAM ?= 128
+ifeq ($(shell test '$(RAM)' -ge 64 -a '$(RAM)' -le 2048 2>/dev/null && echo yes),)
+$(error RAM must be an integer between 64 and 2048 MiB)
+endif
 
 OBJS = \
   $K/entry.o \
@@ -106,10 +117,8 @@ $K/kernel: $(OBJS) $K/kernel.ld
 $K/%.o: $K/%.S
 	$(CC) -march=rv64gc -g $(DETFLAGS) -c -o $@ $<
 
-$K/vm.o $U/cowtest.o: $K/forkmode.h
-
 $K/forkmode.h: FORCE
-	@printf '#define FORK_COW %s\n' '$(COW)' > $@.tmp
+	@printf '#define FORK_EAGER 0\n#define FORK_COW 1\n#define FORK_ODF 2\n#define FORK_MODE %s\n#define FORK_NAME "%s"\n#define RAM_MIB %s\n' '$(if $(filter eager,$(FORK)),0,$(if $(filter cow,$(FORK)),1,2))' '$(FORK)' '$(RAM)' > $@.tmp
 	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
 
 .PHONY: FORCE
@@ -151,6 +160,7 @@ UPROGS=\
 	$U/_cowtest\
 	$U/_echo\
 	$U/_forktest\
+	$U/_forkbench\
 	$U/_grep\
 	$U/_init\
 	$U/_kill\
@@ -168,6 +178,8 @@ UPROGS=\
 	$U/_forphan\
 	$U/_dorphan\
 	$U/_sync\
+
+$(OBJS) $(ULIB) $(UPROGS:$U/_%=$U/%.o): $K/forkmode.h
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)
@@ -192,7 +204,7 @@ ifndef CPUS
 CPUS := 3
 endif
 
-QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m 128M -smp $(CPUS) -nographic
+QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m $(RAM)M -smp $(CPUS) -nographic
 QEMUOPTS += -global virtio-mmio.force-legacy=false
 QEMUOPTS += -drive file=fs.img,if=none,format=raw,id=x0
 QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0

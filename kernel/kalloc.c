@@ -99,6 +99,23 @@ krefcnt(void *pa)
   return refs;
 }
 
+// Drop a shared reference, or retain the last one for the caller to destroy.
+int
+ksharedrelease(void *pa)
+{
+  int index = pageindex(pa);
+  int shared;
+
+  acquire(&kmem.lock);
+  if (kmem.refs[index] < 1)
+    panic("ksharedrelease");
+  shared = kmem.refs[index] > 1;
+  if (shared)
+    kmem.refs[index]--;
+  release(&kmem.lock);
+  return shared;
+}
+
 // Allocate one 4096-byte page of physical memory.
 // Returns a pointer that the kernel can use.
 // Returns 0 if the memory cannot be allocated.

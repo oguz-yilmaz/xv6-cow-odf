@@ -84,9 +84,68 @@ kvminithart()
   sfence_vma();
 }
 
+#if FORK_MODE == FORK_ODF
+#define PTSPAN (PGSIZE * 512L)
+
+// Data references count PTEs in distinct tables, not processes sharing a table.
+static void
+ptrelease(pagetable_t table)
+{
+  if (ksharedrelease(table))
+    return;
+  for (int i = 0; i < 512; i++)
+    if (table[i] & PTE_V)
+      kfree((void *)PTE2PA(table[i]));
+  kfree(table);
+}
+
+static int
+ptprivate(pte_t *entry)
+{
+  pagetable_t old = (pagetable_t)PTE2PA(*entry);
+  if (krefcnt(old) == 1)
+    return 0;
+  pagetable_t new = (pagetable_t)kalloc();
+  if (new == 0)
+    return -1;
+  memmove(new, old, PGSIZE);
+  for (int i = 0; i < 512; i++)
+    if (new[i] & PTE_V)
+      kaddref((void *)PTE2PA(new[i]));
+  *entry = PA2PTE(new) | PTE_V;
+  sfence_vma();
+  ptrelease(old);
+  return 0;
+}
+#endif
+
+static pte_t *
+walklevel(pagetable_t pagetable, uint64 va, int target, int alloc)
+{
+  if (va >= MAXVA)
+    panic("walk");
+
+  for (int level = 2; level > target; level--) {
+    pte_t *pte = &pagetable[PX(level, va)];
+    if (*pte & PTE_V) {
+#if FORK_MODE == FORK_ODF
+      if (level == 1 && alloc && ptprivate(pte) < 0)
+        return 0;
+#endif
+      pagetable = (pagetable_t)PTE2PA(*pte);
+    } else {
+      if (!alloc || (pagetable = (pagetable_t)kalloc()) == 0)
+        return 0;
+      memset(pagetable, 0, PGSIZE);
+      *pte = PA2PTE(pagetable) | PTE_V;
+    }
+  }
+  return &pagetable[PX(target, va)];
+}
+
 // Return the address of the PTE in page table pagetable
 // that corresponds to virtual address va.  If alloc!=0,
-// create any required page-table pages.
+// create any required page-table pages and make the leaf table private.
 //
 // The risc-v Sv39 scheme has three levels of page-table
 // pages. A page-table page contains 512 64-bit PTEs.
@@ -99,21 +158,7 @@ kvminithart()
 pte_t *
 walk(pagetable_t pagetable, uint64 va, int alloc)
 {
-  if (va >= MAXVA)
-    panic("walk");
-
-  for (int level = 2; level > 0; level--) {
-    pte_t *pte = &pagetable[PX(level, va)];
-    if (*pte & PTE_V) {
-      pagetable = (pagetable_t)PTE2PA(*pte);
-    } else {
-      if (!alloc || (pagetable = (pde_t *)kalloc()) == 0)
-        return 0;
-      memset(pagetable, 0, PGSIZE);
-      *pte = PA2PTE(pagetable) | PTE_V;
-    }
-  }
-  return &pagetable[PX(0, va)];
+  return walklevel(pagetable, va, 0, alloc);
 }
 
 // Look up a virtual address, return the physical address,
@@ -188,18 +233,76 @@ uvmcreate()
   return pagetable;
 }
 
+#if FORK_MODE == FORK_ODF
+static int
+ptmapped(pagetable_t table, int first, int last)
+{
+  for (int i = first; i < last; i++)
+    if (table[i] & PTE_V)
+      return 1;
+  return 0;
+}
+
+static int
+unmapshared(pagetable_t pagetable, uint64 va, uint64 end, int do_free)
+{
+  // Prepare partial tables before removing anything, so allocation can fail.
+  for (int pass = 0; pass < 2; pass++) {
+    for (uint64 a = va, next; a < end; a = next) {
+      uint64 base = a & ~(PTSPAN - 1);
+      next = base + PTSPAN;
+      if (next > end)
+        next = end;
+      pte_t *entry = walklevel(pagetable, a, 1, 0);
+      if (entry == 0 || (*entry & PTE_V) == 0)
+        continue;
+      pagetable_t table = (pagetable_t)PTE2PA(*entry);
+      int first = (a - base) / PGSIZE;
+      int last = (next - base) / PGSIZE;
+      int shared = krefcnt(table) > 1;
+      if (shared && !ptmapped(table, first, last))
+        continue;
+      int detach =
+        do_free &&
+        ((first == 0 && last == 512) ||
+         (shared && !ptmapped(table, 0, first) && !ptmapped(table, last, 512)));
+      if (pass == 0) {
+        if (shared && !detach && ptprivate(entry) < 0)
+          return -1;
+      } else if (detach) {
+        *entry = 0;
+        sfence_vma();
+        ptrelease(table);
+      } else {
+        for (int i = first; i < last; i++) {
+          if ((table[i] & PTE_V) == 0)
+            continue;
+          if (do_free)
+            kfree((void *)PTE2PA(table[i]));
+          table[i] = 0;
+        }
+      }
+    }
+  }
+  sfence_vma();
+  return 0;
+}
+#endif
+
 // Remove npages of mappings starting from va. va must be
 // page-aligned. It's OK if the mappings don't exist.
-// Optionally free the physical memory.
-void
+// Optionally free the physical memory. Return -1 if a table cannot be split.
+int
 uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 {
-  uint64 a;
-  pte_t *pte;
-
   if ((va % PGSIZE) != 0)
     panic("uvmunmap: not aligned");
 
+#if FORK_MODE == FORK_ODF
+  return unmapshared(pagetable, va, va + npages * PGSIZE, do_free);
+#else
+  uint64 a;
+  pte_t *pte;
   for (a = va; a < va + npages * PGSIZE; a += PGSIZE) {
     if ((pte = walk(pagetable, a, 0)) == 0) // leaf page table entry allocated?
       continue;
@@ -211,6 +314,8 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
     }
     *pte = 0;
   }
+  return 0;
+#endif
 }
 
 // Allocate PTEs and physical memory to grow a process from oldsz to
@@ -245,7 +350,7 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
 // Deallocate user pages to bring the process size from oldsz to
 // newsz.  oldsz and newsz need not be page-aligned, nor does newsz
 // need to be less than oldsz.  oldsz can be larger than the actual
-// process size.  Returns the new process size.
+// process size. Return oldsz if a shared table cannot be split.
 uint64
 uvmdealloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz)
 {
@@ -254,12 +359,28 @@ uvmdealloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz)
 
   if (PGROUNDUP(newsz) < PGROUNDUP(oldsz)) {
     int npages = (PGROUNDUP(oldsz) - PGROUNDUP(newsz)) / PGSIZE;
-    uvmunmap(pagetable, PGROUNDUP(newsz), npages, 1);
+    if (uvmunmap(pagetable, PGROUNDUP(newsz), npages, 1) < 0)
+      return oldsz;
   }
 
   return newsz;
 }
 
+#if FORK_MODE == FORK_ODF
+static void
+uvmrelease(pagetable_t pagetable, int level)
+{
+  if (level == 0) {
+    ptrelease(pagetable);
+    return;
+  }
+  for (int i = 0; i < 512; i++) {
+    if (pagetable[i] & PTE_V)
+      uvmrelease((pagetable_t)PTE2PA(pagetable[i]), level - 1);
+  }
+  kfree(pagetable);
+}
+#else
 // Recursively free page-table pages.
 // All leaf mappings must already have been removed.
 void
@@ -279,22 +400,75 @@ freewalk(pagetable_t pagetable)
   }
   kfree((void *)pagetable);
 }
+#endif
 
 // Free user memory pages,
 // then free page-table pages.
 void
 uvmfree(pagetable_t pagetable, uint64 sz)
 {
+#if FORK_MODE == FORK_ODF
+  uvmrelease(pagetable, 2);
+#else
   if (sz > 0)
     uvmunmap(pagetable, 0, PGROUNDUP(sz) / PGSIZE, 1);
   freewalk(pagetable);
+#endif
 }
 
-// Copy user mappings, sharing physical pages when COW is enabled.
-// Return 0 on success, -1 after cleaning up a failed copy.
+#if FORK_MODE == FORK_ODF
+static int
+uvmshare(pagetable_t old, pagetable_t new, uint64 sz)
+{
+  for (uint64 a = 0; a < sz; a += PTSPAN) {
+    pte_t *src = walklevel(old, a, 1, 0);
+    if (src == 0) {
+      a = (a & ~((1L << PXSHIFT(2)) - 1)) + (1L << PXSHIFT(2)) - PTSPAN;
+      continue;
+    }
+    if ((*src & PTE_V) == 0)
+      continue;
+    pte_t *dst = walklevel(new, a, 1, 1);
+    if (dst == 0)
+      return -1;
+    pagetable_t table = (pagetable_t)PTE2PA(*src);
+    if (*dst & PTE_V) {
+      // The table containing the per-process trapframe must stay private.
+      for (int i = 0; i < 512 && a + i * PGSIZE < sz; i++) {
+        if ((table[i] & PTE_V) == 0)
+          continue;
+        pte_t pte = table[i];
+        if (pte & PTE_W)
+          pte = (pte & ~PTE_W) | PTE_COW;
+        uint64 pa = PTE2PA(pte);
+        if (mappages(new, a + i * PGSIZE, PGSIZE, pa, PTE_FLAGS(pte)) < 0)
+          return -1;
+        kaddref((void *)pa);
+        table[i] = pte;
+      }
+    } else {
+      if (krefcnt(table) == 1) {
+        for (int i = 0; i < 512; i++)
+          if ((table[i] & (PTE_V | PTE_W)) == (PTE_V | PTE_W))
+            table[i] = (table[i] & ~PTE_W) | PTE_COW;
+      }
+      kaddref(table);
+      *dst = *src;
+    }
+  }
+  return 0;
+}
+#endif
+
+// Copy or share user mappings. The caller frees the child table on failure.
 int
 uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 {
+#if FORK_MODE == FORK_ODF
+  int result = uvmshare(old, new, sz);
+  sfence_vma();
+  return result;
+#else
   pte_t *pte;
   uint64 pa, i;
   uint flags;
@@ -306,7 +480,7 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
       continue; // physical page hasn't been allocated
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-#if FORK_COW
+#if FORK_MODE == FORK_COW
     if (flags & PTE_W)
       flags = (flags & ~PTE_W) | PTE_COW;
     if (mappages(new, i, PGSIZE, pa, flags) != 0)
@@ -331,6 +505,7 @@ err:
   uvmunmap(new, 0, i / PGSIZE, 1);
   sfence_vma();
   return -1;
+#endif
 }
 
 // mark a PTE invalid for user access.
@@ -340,7 +515,7 @@ uvmclear(pagetable_t pagetable, uint64 va)
 {
   pte_t *pte;
 
-  pte = walk(pagetable, va, 0);
+  pte = walk(pagetable, va, 1);
   if (pte == 0)
     panic("uvmclear");
   *pte &= ~PTE_U;
@@ -473,6 +648,8 @@ vmfault(pagetable_t pagetable, uint64 psz, uint64 va, int read)
   pte = walk(pagetable, va, 0);
   if (pte && (*pte & PTE_V)) {
     if (read || (*pte & (PTE_U | PTE_COW)) != (PTE_U | PTE_COW))
+      return 0;
+    if ((pte = walk(pagetable, va, 1)) == 0)
       return 0;
     uint64 pa = PTE2PA(*pte);
     uint flags = (PTE_FLAGS(*pte) | PTE_W) & ~PTE_COW;
